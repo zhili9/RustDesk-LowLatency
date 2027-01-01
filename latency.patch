@@ -1,5 +1,5 @@
 diff --git a/src/client.rs b/src/client.rs
-index f66099d..78bf6a2 100644
+index f66099d..1eec2e0 100644
 --- a/src/client.rs
 +++ b/src/client.rs
 @@ -111,6 +111,7 @@ pub const MILLI1: Duration = Duration::from_millis(1);
@@ -10,34 +10,7 @@ index f66099d..78bf6a2 100644
  pub const VIDEO_QUEUE_SIZE: usize = 120;
  const MAX_DECODE_FAIL_COUNTER: usize = 3;
  
-@@ -246,12 +247,16 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
-                 match res {
-                     // A direct connection is the outcome this race exists to protect: commit it
-                     // outright, and a held relay conn just drops.
--                    Ok(conn) if is_p2p(&conn) || others_fut.is_none() => return Ok(conn),
-+                    Ok(conn) if is_p2p(&conn) => return Ok(conn),
-                     // `webrtc_fut` is a whole punch attempt, not just the WebRTC connect, so it
-                     // can end in a relay of its own. Committing that immediately would preempt a
-                     // direct punch still in flight on the other branch — the exact inversion this
-                     // function exists to prevent — so hold it on the same terms as any relay.
-                     Ok(conn) => {
-+                        // Both routes are relayed. Return the first without waiting.
-+                        if others_fut.is_none() {
-+                            return Ok(held.take().unwrap_or(conn));
-+                        }
-                         if held.is_none() {
-                             held = Some(conn);
-                             window.as_mut().reset(
-@@ -298,7 +303,7 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
-                         // direct attempt is still in flight (here or in `unfinished`), hold it
-                         // and keep racing for the preference window instead of discarding them.
-                         if webrtc_fut.is_none() && unfinished.is_empty() {
--                            return Ok(conn);
-+                            return Ok(held.take().unwrap_or(conn));
-                         }
-                         if held.is_none() {
-                             held = Some(conn);
-@@ -583,19 +588,31 @@ impl Client {
+@@ -583,19 +584,31 @@ impl Client {
              contained,
          )
          .boxed();
@@ -81,7 +54,7 @@ index f66099d..78bf6a2 100644
          }
      }
  
-@@ -3979,7 +3996,7 @@ impl LoginConfigHandler {
+@@ -3979,7 +3992,7 @@ impl LoginConfigHandler {
  /// Media data.
  pub enum MediaData {
      VideoQueue,
@@ -90,7 +63,7 @@ index f66099d..78bf6a2 100644
      AudioFrame(Box<AudioFrame>),
      AudioFormat(AudioFormat),
      Reset,
-@@ -3997,7 +4014,7 @@ pub fn start_video_thread<F, T>(
+@@ -3997,7 +4010,7 @@ pub fn start_video_thread<F, T>(
      session: Session<T>,
      display: usize,
      video_receiver: mpsc::Receiver<MediaData>,
@@ -99,7 +72,7 @@ index f66099d..78bf6a2 100644
      fps: Arc<RwLock<Option<usize>>>,
      chroma: Arc<RwLock<Option<Chroma>>>,
      discard_queue: Arc<RwLock<bool>>,
-@@ -4017,12 +4034,13 @@ pub fn start_video_thread<F, T>(
+@@ -4017,12 +4030,13 @@ pub fn start_video_thread<F, T>(
          let mut video_handler = None;
          let mut count = 0;
          let mut duration = std::time::Duration::ZERO;
@@ -114,7 +87,7 @@ index f66099d..78bf6a2 100644
                              MediaData::VideoFrame(vf) => {
                                  *discard_queue.write().unwrap() = false;
                                  *vf
-@@ -4061,12 +4079,17 @@ pub fn start_video_thread<F, T>(
+@@ -4061,12 +4075,17 @@ pub fn start_video_thread<F, T>(
                              let format_changed = handler.decoder.format() != format;
                              match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                  Ok(true) => {
@@ -138,19 +111,18 @@ index f66099d..78bf6a2 100644
  
                                      // chroma
                                      if tmp_chroma.is_some() && last_chroma != tmp_chroma {
-@@ -5620,6 +5643,24 @@ mod webrtc_race_tests {
+@@ -5620,6 +5639,23 @@ mod webrtc_race_tests {
          .boxed()
      }
  
 +    #[tokio::test]
-+    async fn first_relay_survives_when_both_relay() {
-+        for (a, b) in [(10, 120), (120, 10)] {
-+            let result = race_transports_prefer_webrtc(
-+                ok_after(a, "first-leg"), vec![ok_after(b, "second-leg")],
-+                1000, NOT_P2P,
-+            ).await.unwrap();
-+            assert_eq!(result, if a < b { "first-leg" } else { "second-leg" });
-+        }
++    async fn late_direct_wins_over_tcp_relay() {
++        let result = race_transports_prefer_webrtc(
++            ok_after(250, "direct"), vec![ok_after(10, "tcp-relay")],
++            super::Client::outer_direct_window_ms(""),
++            |route| *route == "direct",
++        ).await.unwrap();
++        assert_eq!(result, "direct");
 +    }
 +
 +    #[test]
