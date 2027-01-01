@@ -1,17 +1,87 @@
 diff --git a/src/client.rs b/src/client.rs
-index f66099d..f7b4cd8 100644
+index f66099d..78bf6a2 100644
 --- a/src/client.rs
 +++ b/src/client.rs
-@@ -111,6 +111,8 @@ pub const MILLI1: Duration = Duration::from_millis(1);
+@@ -111,6 +111,7 @@ pub const MILLI1: Duration = Duration::from_millis(1);
  pub const SEC30: Duration = Duration::from_secs(30);
  // Empirical restart reconnect grace window.
  const RESTART_REMOTE_DEVICE_GRACE: Duration = Duration::from_secs(5 * 60);
 +mod presentation;
-+mod relay_budget;
  pub const VIDEO_QUEUE_SIZE: usize = 120;
  const MAX_DECODE_FAIL_COUNTER: usize = 3;
  
-@@ -3979,7 +3981,7 @@ impl LoginConfigHandler {
+@@ -246,12 +247,16 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
+                 match res {
+                     // A direct connection is the outcome this race exists to protect: commit it
+                     // outright, and a held relay conn just drops.
+-                    Ok(conn) if is_p2p(&conn) || others_fut.is_none() => return Ok(conn),
++                    Ok(conn) if is_p2p(&conn) => return Ok(conn),
+                     // `webrtc_fut` is a whole punch attempt, not just the WebRTC connect, so it
+                     // can end in a relay of its own. Committing that immediately would preempt a
+                     // direct punch still in flight on the other branch — the exact inversion this
+                     // function exists to prevent — so hold it on the same terms as any relay.
+                     Ok(conn) => {
++                        // Both routes are relayed. Return the first without waiting.
++                        if others_fut.is_none() {
++                            return Ok(held.take().unwrap_or(conn));
++                        }
+                         if held.is_none() {
+                             held = Some(conn);
+                             window.as_mut().reset(
+@@ -298,7 +303,7 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
+                         // direct attempt is still in flight (here or in `unfinished`), hold it
+                         // and keep racing for the preference window instead of discarding them.
+                         if webrtc_fut.is_none() && unfinished.is_empty() {
+-                            return Ok(conn);
++                            return Ok(held.take().unwrap_or(conn));
+                         }
+                         if held.is_none() {
+                             held = Some(conn);
+@@ -583,19 +588,31 @@ impl Client {
+             contained,
+         )
+         .boxed();
+-        if has_webrtc_offerer {
+-            return race_transports_prefer_webrtc(
+-                preferred_fut,
+-                vec![fallback_fut],
+-                Self::relay_fallback_delay_ms(),
+-                |result| result.0 .1,
+-            )
+-            .await;
++        // The primary request may use UDP alone. A fast TCP relay must not
++        // abort that attempt either. Explicit relay policy returned above.
++        let budget = Self::outer_direct_window_ms(
++            &LocalConfig::get_option(keys::OPTION_RELAY_FALLBACK_DELAY),
++        );
++        let started = std::time::Instant::now();
++        let result = race_transports_prefer_webrtc(
++            preferred_fut,
++            vec![fallback_fut],
++            budget,
++            |result| result.0 .1,
++        ).await;
++        if let Ok(winner) = &result {
++            log::info!("route winner direct={} window_ms={} setup_ms={}",
++                winner.0 .1, budget, started.elapsed().as_millis());
+         }
+-        let connect_futures = vec![preferred_fut, fallback_fut];
+-        match select_ok(connect_futures).await {
+-            Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
+-            Err(e) => Err(e),
++        result
++    }
++
++    // Only extend the outer race. Never multiply this wait across nested races.
++    fn outer_direct_window_ms(setting: &str) -> u64 {
++        match setting.trim().parse::<f64>() {
++            Ok(secs) if secs.is_finite() && secs > 0.0 =>
++                (secs * 1000.0).round().clamp(1.0, 120_000.0) as u64,
++            _ => 8_000,
+         }
+     }
+ 
+@@ -3979,7 +3996,7 @@ impl LoginConfigHandler {
  /// Media data.
  pub enum MediaData {
      VideoQueue,
@@ -20,7 +90,7 @@ index f66099d..f7b4cd8 100644
      AudioFrame(Box<AudioFrame>),
      AudioFormat(AudioFormat),
      Reset,
-@@ -3997,7 +3999,7 @@ pub fn start_video_thread<F, T>(
+@@ -3997,7 +4014,7 @@ pub fn start_video_thread<F, T>(
      session: Session<T>,
      display: usize,
      video_receiver: mpsc::Receiver<MediaData>,
@@ -29,7 +99,7 @@ index f66099d..f7b4cd8 100644
      fps: Arc<RwLock<Option<usize>>>,
      chroma: Arc<RwLock<Option<Chroma>>>,
      discard_queue: Arc<RwLock<bool>>,
-@@ -4017,12 +4019,13 @@ pub fn start_video_thread<F, T>(
+@@ -4017,12 +4034,13 @@ pub fn start_video_thread<F, T>(
          let mut video_handler = None;
          let mut count = 0;
          let mut duration = std::time::Duration::ZERO;
@@ -44,7 +114,7 @@ index f66099d..f7b4cd8 100644
                              MediaData::VideoFrame(vf) => {
                                  *discard_queue.write().unwrap() = false;
                                  *vf
-@@ -4061,12 +4064,17 @@ pub fn start_video_thread<F, T>(
+@@ -4061,12 +4079,17 @@ pub fn start_video_thread<F, T>(
                              let format_changed = handler.decoder.format() != format;
                              match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
                                  Ok(true) => {
@@ -68,65 +138,44 @@ index f66099d..f7b4cd8 100644
  
                                      // chroma
                                      if tmp_chroma.is_some() && last_chroma != tmp_chroma {
+@@ -5620,6 +5643,24 @@ mod webrtc_race_tests {
+         .boxed()
+     }
+ 
++    #[tokio::test]
++    async fn first_relay_survives_when_both_relay() {
++        for (a, b) in [(10, 120), (120, 10)] {
++            let result = race_transports_prefer_webrtc(
++                ok_after(a, "first-leg"), vec![ok_after(b, "second-leg")],
++                1000, NOT_P2P,
++            ).await.unwrap();
++            assert_eq!(result, if a < b { "first-leg" } else { "second-leg" });
++        }
++    }
++
++    #[test]
++    fn outer_window_preserves_user_choice() {
++        assert_eq!(super::Client::outer_direct_window_ms(""), 8000);
++        assert_eq!(super::Client::outer_direct_window_ms("2.5"), 2500);
++        assert_eq!(super::Client::outer_direct_window_ms("NaN"), 8000);
++    }
++
+     const NOT_P2P: fn(&&'static str) -> bool = |_| false;
+ 
+     // A direct result must win even when it lands first — the LAN ordering, where ICE beats the
 diff --git a/src/client/io_loop.rs b/src/client/io_loop.rs
-index 5fb8699..525e8b6 100644
+index 5fb8699..49a1e55 100644
 --- a/src/client/io_loop.rs
 +++ b/src/client/io_loop.rs
-@@ -98,6 +98,7 @@ pub struct Remote<T: InvokeUiSession> {
-     elevation_requested: bool,
-     peer_info: ParsedPeerInfo,
-     video_threads: HashMap<usize, VideoThread>,
-+    relay_budget: super::relay_budget::RelayBudget,
-     last_auto_fps: Option<usize>,
-     chroma: Arc<RwLock<Option<Chroma>>>,
-     last_record_state: bool,
-@@ -152,6 +153,7 @@ impl<T: InvokeUiSession> Remote<T> {
-             elevation_requested: false,
-             peer_info: Default::default(),
-             video_threads: Default::default(),
-+            relay_budget: Default::default(),
-             last_auto_fps: None,
-             chroma: Default::default(),
-             last_record_state: false,
-@@ -851,6 +853,7 @@ impl<T: InvokeUiSession> Remote<T> {
-                         Some(misc::Union::Option(ref option)) => {
-                             if option.custom_fps > 0 {
-                                 self.last_auto_fps = None;
-+                                self.relay_budget = Default::default();
-                             }
-                         }
-                         Some(misc::Union::RefreshVideo(_)) => {
-@@ -1557,7 +1560,7 @@ impl<T: InvokeUiSession> Remote<T> {
+@@ -1557,7 +1557,6 @@ impl<T: InvokeUiSession> Remote<T> {
          }
      }
  
 -    // Currently, this function only considers decoding speed and queue length, not network delay.
-+    // Bound relay FPS on sustained excess delay; preserve the local decoder limit.
      // The controlled end can consider auto fps as the maximum decoding fps.
      #[inline]
      async fn fps_control(
-@@ -1605,7 +1608,11 @@ impl<T: InvokeUiSession> Remote<T> {
-         if limited_fps > custom_fps {
-             limited_fps = custom_fps;
-         }
-+        let relay_limit = self.relay_budget.limit(direct, custom_fps);
-+        limited_fps = limited_fps.min(relay_limit);
-         let last_auto_fps = self.last_auto_fps;
-+        let relay_backoff = relay_limit < custom_fps
-+            && last_auto_fps.unwrap_or(custom_fps) > relay_limit;
-         let displays = self.video_threads.keys().cloned().collect::<Vec<_>>();
-         let mut fps_trending = |display: usize| {
-             let thread = self.video_threads.get_mut(&display)?;
-@@ -1634,7 +1641,7 @@ impl<T: InvokeUiSession> Remote<T> {
-         let trendings: Vec<_> = displays.iter().map(|k| fps_trending(*k)).collect();
-         let should_decrease = trendings.iter().any(|v| *v == Some(false));
-         let should_increase = !should_decrease && trendings.iter().any(|v| *v == Some(true));
--        if last_auto_fps.is_none() || should_decrease || should_increase {
-+        if relay_backoff || last_auto_fps.is_none() || should_decrease || should_increase {
-             // limited_fps to ensure decoding is faster than encoding
-             let mut auto_fps = limited_fps;
-             if should_decrease && limited_fps < max_queue_len {
-@@ -1737,11 +1744,11 @@ impl<T: InvokeUiSession> Remote<T> {
+@@ -1737,11 +1736,11 @@ impl<T: InvokeUiSession> Remote<T> {
                      if Self::contains_key_frame(&vf) {
                          thread
                              .video_sender
@@ -140,26 +189,17 @@ index 5fb8699..525e8b6 100644
                              drop(video_queue);
                              self.handler.refresh_video(display as _);
                          } else {
-@@ -2499,6 +2506,10 @@ impl<T: InvokeUiSession> Remote<T> {
+@@ -2499,6 +2498,9 @@ impl<T: InvokeUiSession> Remote<T> {
                      _ => {}
                  },
                  Some(message::Union::TestDelay(t)) => {
 +                    if !t.from_client && t.last_delay > 0 {
-+                        self.relay_budget.observe(t.last_delay as u32);
 +                        log::debug!("peer probe delay_ms={} bitrate={}", t.last_delay, t.target_bitrate);
 +                    }
                      self.handler.handle_test_delay(t, peer).await;
                  }
                  Some(message::Union::AudioFrame(frame)) => {
-@@ -2615,6 +2626,7 @@ impl<T: InvokeUiSession> Remote<T> {
- 
-     fn set_peer_info(&mut self, pi: &PeerInfo) {
-         self.last_auto_fps = None;
-+        self.relay_budget = Default::default();
-         self.peer_info.platform = pi.platform.clone();
- 
-         // Check features field for terminal support
-@@ -3165,7 +3177,7 @@ struct FpsControl {
+@@ -3165,7 +3167,7 @@ struct FpsControl {
  }
  
  struct VideoThread {
@@ -258,74 +298,5 @@ index 0000000..f059248
 +    for i in 0..600 {
 +        assert!(p.show(t+Duration::from_millis(i*16), Duration::from_millis(8),
 +            Duration::from_millis(3), true, true));
-+    }
-+}
-diff --git a/src/client/relay_budget.rs b/src/client/relay_budget.rs
-new file mode 100644
-index 0000000..693fef5
---- /dev/null
-+++ b/src/client/relay_budget.rs
-@@ -0,0 +1,63 @@
-+use std::collections::VecDeque;
-+
-+/// Track excess delay, not geographical distance. One instance per session.
-+#[derive(Default)]
-+pub(super) struct RelayBudget {
-+    window: VecDeque<u32>,
-+    bad: u8,
-+    good: u8,
-+    capped: bool,
-+}
-+
-+impl RelayBudget {
-+    pub(super) fn observe(&mut self, ms: u32) {
-+        if ms == 0 { return; }
-+        self.window.push_back(ms);
-+        if self.window.len() > 20 { self.window.pop_front(); }
-+        let extra = ms - *self.window.iter().min().unwrap();
-+        self.bad = if extra >= 90 { self.bad.saturating_add(1) } else { 0 };
-+        self.good = if extra <= 35 { self.good.saturating_add(1) } else { 0 };
-+        if self.bad >= 3 { self.capped = true; }
-+        if self.good >= 4 { self.capped = false; }
-+    }
-+
-+    pub(super) fn limit(&self, direct: bool, requested: usize) -> usize {
-+        if direct || requested < 18 || !self.capped { return requested; }
-+        requested.min((requested * 3 / 4).max(15))
-+    }
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+    #[test]
-+    fn ignores_distance_spikes_and_direct_paths() {
-+        let mut b=RelayBudget::default();
-+        for ms in [0,230,232,400,235,230,340,350] { b.observe(ms); assert_eq!(b.limit(false,30),30); }
-+        b.observe(360);
-+        assert_eq!(b.limit(false,30),22);
-+        assert_eq!(b.limit(true,30),30);
-+        assert_eq!(b.limit(false,10),10);
-+        for _ in 0..3 { b.observe(240); assert_eq!(b.limit(false,30),22); }
-+        b.observe(240);
-+        assert_eq!(b.limit(false,30),30);
-+    }
-+    #[test]
-+    fn old_route_expires() {
-+        let mut b=RelayBudget::default();
-+        b.observe(25);
-+        for _ in 0..25 { b.observe(180); }
-+        assert_eq!(b.limit(false,60),60);
-+    }
-+}
-+
-+#[test]
-+fn cap_never_raises_a_manual_limit() {
-+    let mut b = RelayBudget::default();
-+    for ms in [80, 210, 220, 230] { b.observe(ms); }
-+    for fps in 5..=120 {
-+        assert_eq!(b.limit(true, fps), fps);
-+        assert!(b.limit(false, fps) <= fps);
-+        if fps < 18 { assert_eq!(b.limit(false, fps), fps); }
 +    }
 +}
